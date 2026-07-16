@@ -7,6 +7,7 @@ import {
   useState,
   type ChangeEvent,
   type DragEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
   type WheelEvent as ReactWheelEvent,
@@ -17,6 +18,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDot,
+  ClipboardPaste,
   Copy,
   Download,
   Eye,
@@ -57,6 +59,7 @@ import {
   Line,
   Path as KonvaPath,
   Rect,
+  Shape as KonvaShape,
   Stage,
   Star,
   Text as KonvaText,
@@ -65,6 +68,22 @@ import type { KonvaEventObject } from "konva/lib/Node";
 import type { Stage as KonvaStage } from "konva/lib/Stage";
 import { buildBubbleLayers, migrateBubbleStyle } from "./vector-speech-bubble.js";
 import { COMIC_EFFECT_CATEGORIES, comicEffectPresetName, createComicEffectMarks } from "./comic-effect-vectors";
+import { applySfxPreset, createSfxStyle, drawSfx, getSfxPreset, normalizeSfxStyle, SFX_PRESETS, type SfxStyle } from "./sfx-style";
+import { SfxFullControls } from "./sfx-full-controls";
+import {
+  combineSegmentationCandidates,
+  composeMaskedImage,
+  detectForegroundCandidates,
+  loadRasterImage,
+  scaleMaskData,
+  UpscaleService,
+  type LayerMask,
+  type SegmentationCandidate,
+  type UpscaleImageType,
+  type UpscaleOptions,
+  type UpscaleProgress,
+  type UpscaleRange,
+} from "./image-processing";
 
 type ElementKind = "panel" | "balloon" | "text" | "sfx";
 type BalloonStyle = "dialogue" | "rounded" | "cloud" | "thought" | "shout" | "explosion" | "whisper" | "narration" | "machine" | "custom";
@@ -74,7 +93,23 @@ type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
 type SmartGuide = { axis: "x" | "y"; value: number; label: string };
 type PanelLayerBlendMode = "source-over" | "multiply" | "screen" | "overlay" | "soft-light";
 type PanelLayerBase = { id: string; name: string; visible: boolean; locked: boolean; opacity: number; blendMode: PanelLayerBlendMode };
-type PanelImageLayer = PanelLayerBase & { type: "image"; imageSrc: string; imageAssetId?: string; offsetX: number; offsetY: number; scale: number; rotation: number; fitMode: "cover" | "contain" | "free"; smoothing: "high" | "pixelated" };
+type PanelImageLayer = PanelLayerBase & {
+  type: "image";
+  /** Current rendered source. Original data stays in originalImageSrc and the project asset. */
+  imageSrc: string;
+  originalImageSrc?: string;
+  imageAssetId?: string;
+  originalWidth?: number;
+  originalHeight?: number;
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+  rotation: number;
+  fitMode: "cover" | "contain" | "free";
+  smoothing: "high" | "pixelated";
+  layerMask?: LayerMask;
+  upscaleMetadata?: { scale: number; imageType: UpscaleImageType; strength: number; appliedAt: number; sourceLayerId?: string };
+};
 type PanelEffectLayer = PanelLayerBase & { type: "effect"; effect: "tint" | "tone" | "vignette" | "vector"; color: string; strength: number; vectorPreset?: string; accentColor?: string; density?: number; thickness?: number; spread?: number; roughness?: number; rotation?: number; safeZone?: number };
 type PanelLayer = PanelImageLayer | PanelEffectLayer;
 
@@ -188,6 +223,10 @@ type TextElement = BaseElement & {
   strokeColor?: string;
   strokeWidth?: number;
   textStrokeWidth?: number;
+  /** Effect-only editable rendering settings. Text elements keep this undefined. */
+  sfxStyle?: SfxStyle;
+  /** Embedded TTF/OTF/WOFF source used when the SFX is rendered as vector outlines. */
+  fontVectorData?: string;
 };
 
 type ComicElement = PanelElement | BalloonElement | TextElement;
@@ -271,9 +310,11 @@ type Page = {
   elements: ComicElement[];
 };
 type Project = { id?: string; name: string; pages: Page[]; assets: Asset[]; canvasSettings?: ProjectCanvasSettings; exportSettings?: WebtoonExportSettings; fonts?: FontMetadata[] };
-type Dialog = "new" | "export" | "webtoon-export" | "preview" | "fonts" | null;
+type Dialog = "new" | "export" | "webtoon-export" | "preview" | "fonts" | "remove-background" | "upscale" | null;
+type AdaptivePanel = "library" | "layers" | "properties" | null;
 
 const uid = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+const upscaleService = new UpscaleService();
 
 const DEFAULT_CANVAS_SETTINGS: ProjectCanvasSettings = {
   aspectRatioWidth: 5,
@@ -308,6 +349,9 @@ const DEFAULT_FONTS: FontMetadata[] = [
   { fontId: "noto-sans-kr", fontFamily: "Noto Sans KR", displayName: "Noto Sans KR", supportedLanguages: ["ko", "en"], source: "Google Fonts", author: "The Noto Project Authors", licenseName: "SIL Open Font License 1.1", licenseUrl: "https://openfontlicense.org/open-font-license-official-text/", licenseText: "SIL Open Font License 1.1", commercialUseAllowed: true, modificationAllowed: true, redistributionAllowed: true, isBundledFont: false, isUserFont: false, licenseVerified: true },
   { fontId: "ibm-plex-sans-kr", fontFamily: "IBM Plex Sans KR", displayName: "IBM Plex Sans KR", supportedLanguages: ["ko", "en"], source: "IBM / Google Fonts", author: "IBM", licenseName: "SIL Open Font License 1.1", licenseUrl: "https://openfontlicense.org/open-font-license-official-text/", licenseText: "SIL Open Font License 1.1", commercialUseAllowed: true, modificationAllowed: true, redistributionAllowed: true, isBundledFont: false, isUserFont: false, licenseVerified: true },
   { fontId: "do-hyeon", fontFamily: "Do Hyeon", displayName: "Do Hyeon", supportedLanguages: ["ko", "en"], source: "Google Fonts", author: "Woowa Brothers", licenseName: "SIL Open Font License 1.1", licenseUrl: "https://openfontlicense.org/open-font-license-official-text/", licenseText: "SIL Open Font License 1.1", commercialUseAllowed: true, modificationAllowed: true, redistributionAllowed: true, isBundledFont: false, isUserFont: false, licenseVerified: true },
+  ...([
+    ["black-han-sans", "Black Han Sans", "블랙한산스 · 임팩트"], ["jua", "Jua", "주아 · 둥근"], ["gugi", "Gugi", "구기 · 장식"], ["nanum-brush-script", "Nanum Brush Script", "나눔손글씨 붓"], ["dokdo", "Dokdo", "독도 · 거친 붓"], ["gaegu", "Gaegu", "개구 · 손글씨"], ["bagel-fat-one", "Bagel Fat One", "베이글 팻 원"], ["bungee", "Bungee", "Bungee"], ["bangers", "Bangers", "Bangers"], ["luckiest-guy", "Luckiest Guy", "Luckiest Guy"],
+  ] as const).map(([fontId, fontFamily, displayName]): FontMetadata => ({ fontId, fontFamily, displayName, supportedLanguages: ["ko", "en"], source: "Google Fonts · SFX Editor", author: "Google Fonts contributors", licenseName: "SIL Open Font License 1.1", licenseUrl: "https://openfontlicense.org/open-font-license-official-text/", licenseText: "SIL Open Font License 1.1", commercialUseAllowed: true, modificationAllowed: true, redistributionAllowed: true, isBundledFont: false, isUserFont: false, licenseVerified: true })),
   { fontId: COLDY_WEBTOON_FONT_ID, fontFamily: COLDY_WEBTOON_FONT_FAMILY, displayName: "온글잎 콜디 웹툰 메이커", supportedLanguages: ["ko"], source: "현재 Windows 사용자 폰트", author: "미확인", licenseName: "미확인", licenseUrl: "", commercialUseAllowed: false, modificationAllowed: false, redistributionAllowed: false, isBundledFont: false, isUserFont: false, licenseVerified: false },
 ];
 
@@ -345,6 +389,21 @@ const legacyStyleForVectorShape: Record<string, BalloonStyle> = {
 };
 
 const normaliseAngle = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
+
+const normaliseLayerMask = (mask?: Partial<LayerMask>): LayerMask | undefined => !mask?.maskData ? undefined : {
+  enabled: mask.enabled ?? true,
+  mode: mask.mode === "remove-subject" ? "remove-subject" : "keep-subject",
+  source: mask.source ?? "auto",
+  maskData: mask.maskData,
+  width: Math.max(1, mask.width ?? 1),
+  height: Math.max(1, mask.height ?? 1),
+  feather: mask.feather ?? 0,
+  expand: mask.expand ?? 0,
+  smooth: mask.smooth ?? 0,
+  contrast: mask.contrast ?? 0,
+  decontaminateColor: mask.decontaminateColor ?? 0,
+  inverted: mask.inverted ?? false,
+};
 
 /**
  * Adapts the editor's persisted element into the user-supplied SVG engine.
@@ -406,6 +465,10 @@ const migrateProject = (value: Project): Project => {
         const balloon = fontFixed as BalloonElement;
         return balloon.style === "custom" ? balloon : { ...balloon, vectorStyle: vectorBubbleStyleFor(balloon) };
       }
+      if (fontFixed.type === "sfx") {
+        const effect = fontFixed as TextElement;
+        return { ...effect, sfxStyle: normalizeSfxStyle(effect.sfxStyle, effect.color) };
+      }
       if (fontFixed.type !== "panel") return fontFixed;
       const points = fontFixed.points?.length && fontFixed.points.length >= 3 ? fontFixed.points : fontFixed.shapePath;
       const normalized: PanelElement = {
@@ -417,7 +480,12 @@ const migrateProject = (value: Project): Project => {
         clippingMode: fontFixed.clippingMode ?? "contain",
         childResizeMode: fontFixed.childResizeMode ?? "scale",
       };
-      return withPanelLayers(normalized, panelLayersFor(normalized), normalized.activePanelLayerId);
+      const normalisedLayers = panelLayersFor(normalized).map((layer) => layer.type === "image" ? {
+        ...layer,
+        originalImageSrc: layer.originalImageSrc ?? layer.imageSrc,
+        layerMask: normaliseLayerMask(layer.layerMask),
+      } : layer);
+      return withPanelLayers(normalized, normalisedLayers, normalized.activePanelLayerId);
     }),
   }));
   pages.forEach(normalizePanelHierarchy);
@@ -469,6 +537,7 @@ const legacyPanelImageLayer = (panel: PanelElement): PanelImageLayer | undefined
   opacity: 1,
   blendMode: "source-over",
   imageSrc: panel.imageSrc,
+  originalImageSrc: panel.imageSrc,
   imageAssetId: panel.imageAssetId,
   offsetX: panel.imageOffsetX ?? 0,
   offsetY: panel.imageOffsetY ?? 0,
@@ -502,7 +571,7 @@ const withPanelLayers = (panel: PanelElement, layers: PanelLayer[], activePanelL
   };
 };
 
-const makePanelImageLayer = (source: string, assetId?: string, name = "이미지 레이어"): PanelImageLayer => ({ id: uid(), type: "image", name, visible: true, locked: false, opacity: 1, blendMode: "source-over", imageSrc: source, imageAssetId: assetId, offsetX: 0, offsetY: 0, scale: 1, rotation: 0, fitMode: "cover", smoothing: "high" });
+const makePanelImageLayer = (source: string, assetId?: string, name = "이미지 레이어"): PanelImageLayer => ({ id: uid(), type: "image", name, visible: true, locked: false, opacity: 1, blendMode: "source-over", imageSrc: source, originalImageSrc: source, imageAssetId: assetId, offsetX: 0, offsetY: 0, scale: 1, rotation: 0, fitMode: "cover", smoothing: "high" });
 const makePanelEffectLayer = (effect: PanelEffectLayer["effect"] = "tint", vectorPreset = "focus-classic"): PanelEffectLayer => ({ id: uid(), type: "effect", name: effect === "vector" ? comicEffectPresetName(vectorPreset) : effect === "tone" ? "스크린톤 효과" : effect === "vignette" ? "비네트 효과" : "색상 오버레이", visible: true, locked: false, opacity: effect === "vector" ? .82 : .45, blendMode: effect === "tint" ? "soft-light" : "source-over", effect, color: effect === "tone" ? "#1E2230" : effect === "vector" ? "#151515" : "#6E66FF", accentColor: effect === "vector" ? "#E60012" : undefined, vectorPreset: effect === "vector" ? vectorPreset : undefined, density: effect === "vector" ? 55 : undefined, thickness: effect === "vector" ? 48 : undefined, spread: effect === "vector" ? 55 : undefined, roughness: effect === "vector" ? 44 : undefined, rotation: effect === "vector" ? 0 : undefined, safeZone: effect === "vector" ? 34 : undefined, strength: effect === "tone" ? .36 : .5 });
 
 const flattenPoints = (points: Point[]) => points.flatMap((point) => [point.x, point.y]);
@@ -717,6 +786,21 @@ const getRenderImage = (source?: string) => {
   return renderImageCache.get(source)!.then((image) => image);
 };
 
+/** Mask composition is cached separately from the original asset so the asset remains untouched. */
+const processedLayerImageCache = new Map<string, Promise<HTMLImageElement>>();
+const maskCacheKey = (source: string, mask?: LayerMask) => mask?.enabled ? `${source}|${mask.maskData}|${mask.mode}|${mask.inverted}|${mask.feather}|${mask.expand}|${mask.smooth}|${mask.contrast}` : source;
+const getLayerRenderImage = (layer: PanelImageLayer) => {
+  const key = maskCacheKey(layer.imageSrc, layer.layerMask);
+  if (!processedLayerImageCache.has(key)) {
+    processedLayerImageCache.set(key, composeMaskedImage(layer.imageSrc, layer.layerMask).then(async (result) => {
+      const image = await getRenderImage(result);
+      if (!image) throw new Error("마스크 처리 이미지를 만들 수 없습니다.");
+      return image;
+    }));
+  }
+  return processedLayerImageCache.get(key)!;
+};
+
 const configureHighQualityContext = (ctx: CanvasRenderingContext2D) => {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
@@ -857,8 +941,7 @@ const drawPanelToCanvas = async (ctx: CanvasRenderingContext2D, panel: PanelElem
     ctx.globalAlpha *= layer.opacity;
     ctx.globalCompositeOperation = layer.blendMode;
     if (layer.type === "image") {
-      const asset = assets.find((item) => item.id === layer.imageAssetId);
-      const image = await getRenderImage(imageSource(asset, layer.imageSrc)).catch(() => undefined);
+      const image = await getLayerRenderImage(layer).catch(() => undefined);
       if (image) {
         ctx.translate(layer.offsetX, layer.offsetY);
         ctx.rotate(layer.rotation * Math.PI / 180);
@@ -975,7 +1058,8 @@ const drawBalloonToCanvas = async (ctx: CanvasRenderingContext2D, balloon: Ballo
 const drawTextToCanvas = (ctx: CanvasRenderingContext2D, element: TextElement) => {
   if (!element.visible) return;
   ctx.save(); ctx.translate(element.x, element.y); ctx.rotate(element.rotation * Math.PI / 180); ctx.globalAlpha = element.opacity;
-  drawCanvasText(ctx, element, 0, 0, element.width, Math.max(element.height, element.fontSize));
+  if (element.type === "sfx") drawSfx(ctx, element);
+  else drawCanvasText(ctx, element, 0, 0, element.width, Math.max(element.height, element.fontSize));
   ctx.restore();
 };
 
@@ -1220,6 +1304,9 @@ const createSampleProject = (): Project => {
     stroke: "#FFF6EF",
     fontSize: 66,
     fontStyle: "bold",
+    fontId: "do-hyeon",
+    fontFamily: "Do Hyeon",
+    sfxStyle: createSfxStyle("cute", "#EF557B"),
   };
   const caption: TextElement = {
     id: uid(),
@@ -1279,6 +1366,169 @@ function useRasterImage(src?: string) {
     };
   }, [src]);
   return image;
+}
+
+function useLayerRasterImage(layer: PanelImageLayer) {
+  const [image, setImage] = useState<HTMLImageElement>();
+  const key = maskCacheKey(layer.imageSrc, layer.layerMask);
+  useEffect(() => {
+    let active = true;
+    getLayerRenderImage(layer).then((next) => { if (active) setImage(next); }).catch(() => { if (active) setImage(undefined); });
+    return () => { active = false; };
+  }, [key, layer]);
+  return image;
+}
+
+function MaskBrushEditor({
+  source,
+  maskData,
+  autoMaskData,
+  onChange,
+}: {
+  source: string;
+  maskData: string;
+  autoMaskData?: string;
+  onChange: (maskData: string, source: LayerMask["source"]) => void;
+}) {
+  const previewRef = useRef<HTMLCanvasElement>(null);
+  const maskRef = useRef<HTMLCanvasElement>(null);
+  const imageRef = useRef<HTMLImageElement>();
+  const drawRect = useRef({ x: 0, y: 0, width: 1, height: 1 });
+  const lastPoint = useRef<{ x: number; y: number } | null>(null);
+  const [tool, setTool] = useState<"add" | "remove">("add");
+  const [brushSize, setBrushSize] = useState(28);
+  const [hardness, setHardness] = useState(84);
+  const [view, setView] = useState<"overlay" | "mask" | "edge">("overlay");
+  const redraw = useCallback(() => {
+    const preview = previewRef.current; const mask = maskRef.current; const image = imageRef.current;
+    if (!preview || !mask || !image) return;
+    const ctx = preview.getContext("2d"); if (!ctx) return;
+    const width = preview.width; const height = preview.height;
+    ctx.clearRect(0, 0, width, height);
+    for (let y = 0; y < height; y += 18) for (let x = 0; x < width; x += 18) { ctx.fillStyle = (x / 18 + y / 18) % 2 ? "#252733" : "#1b1d25"; ctx.fillRect(x, y, 18, 18); }
+    const fit = Math.min(width / image.naturalWidth, height / image.naturalHeight);
+    const drawWidth = image.naturalWidth * fit; const drawHeight = image.naturalHeight * fit;
+    const x = (width - drawWidth) / 2; const y = (height - drawHeight) / 2;
+    drawRect.current = { x, y, width: drawWidth, height: drawHeight };
+    if (view !== "mask") ctx.drawImage(image, x, y, drawWidth, drawHeight);
+    if (view === "mask") { ctx.drawImage(mask, x, y, drawWidth, drawHeight); return; }
+    const overlay = document.createElement("canvas"); overlay.width = Math.max(1, Math.round(drawWidth)); overlay.height = Math.max(1, Math.round(drawHeight));
+    const overlayCtx = overlay.getContext("2d");
+    if (!overlayCtx) return;
+    overlayCtx.drawImage(mask, 0, 0, overlay.width, overlay.height);
+    overlayCtx.globalCompositeOperation = "source-atop";
+    overlayCtx.fillStyle = view === "edge" ? "rgba(255,215,80,.95)" : "rgba(97,104,255,.5)";
+    overlayCtx.fillRect(0, 0, overlay.width, overlay.height);
+    ctx.drawImage(overlay, x, y);
+  }, [view]);
+  useEffect(() => {
+    let active = true;
+    Promise.all([loadRasterImage(source), loadRasterImage(maskData)]).then(([image, mask]) => {
+      if (!active) return;
+      imageRef.current = image;
+      const backing = maskRef.current;
+      if (!backing) return;
+      backing.width = image.naturalWidth; backing.height = image.naturalHeight;
+      backing.getContext("2d")?.drawImage(mask, 0, 0, backing.width, backing.height);
+      redraw();
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [maskData, redraw, source]);
+  const pointFor = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect(); const draw = drawRect.current;
+    const x = (event.clientX - rect.left) * (event.currentTarget.width / rect.width);
+    const y = (event.clientY - rect.top) * (event.currentTarget.height / rect.height);
+    const mask = maskRef.current!;
+    return { x: Math.max(0, Math.min(mask.width, (x - draw.x) / draw.width * mask.width)), y: Math.max(0, Math.min(mask.height, (y - draw.y) / draw.height * mask.height)) };
+  };
+  const paint = (from: { x: number; y: number }, to: { x: number; y: number }) => {
+    const mask = maskRef.current; if (!mask) return;
+    const ctx = mask.getContext("2d"); if (!ctx) return;
+    const scale = mask.width / Math.max(1, drawRect.current.width);
+    ctx.save(); ctx.globalCompositeOperation = tool === "add" ? "source-over" : "destination-out";
+    ctx.strokeStyle = "#ffffff"; ctx.fillStyle = "#ffffff"; ctx.globalAlpha = Math.max(.08, hardness / 100);
+    ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.lineWidth = brushSize * scale;
+    ctx.beginPath(); ctx.moveTo(from.x, from.y); ctx.lineTo(to.x, to.y); ctx.stroke(); ctx.restore();
+    redraw();
+  };
+  const endStroke = () => {
+    const mask = maskRef.current; if (mask && lastPoint.current) onChange(mask.toDataURL("image/png"), "auto-and-manual");
+    lastPoint.current = null;
+  };
+  const replaceMask = (value?: string, full = false) => {
+    const mask = maskRef.current; if (!mask) return;
+    const ctx = mask.getContext("2d"); if (!ctx) return;
+    ctx.clearRect(0, 0, mask.width, mask.height);
+    if (full) { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, mask.width, mask.height); }
+    else if (value) loadRasterImage(value).then((image) => { ctx.drawImage(image, 0, 0, mask.width, mask.height); redraw(); onChange(mask.toDataURL("image/png"), "auto-and-manual"); });
+    redraw(); if (full || !value) onChange(mask.toDataURL("image/png"), "auto-and-manual");
+  };
+  return <div className="mask-brush-editor">
+    <div className="mask-editor-toolbar"><button className={tool === "add" ? "active" : ""} onClick={() => setTool("add")}>영역 추가</button><button className={tool === "remove" ? "active" : ""} onClick={() => setTool("remove")}>영역 제거</button><button className={view === "overlay" ? "active" : ""} onClick={() => setView("overlay")}>오버레이</button><button className={view === "mask" ? "active" : ""} onClick={() => setView("mask")}>흑백 마스크</button><button className={view === "edge" ? "active" : ""} onClick={() => setView("edge")}>경계</button></div>
+    <canvas ref={previewRef} className="mask-editor-canvas" width={820} height={480} onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); const point = pointFor(event); lastPoint.current = point; paint(point, point); }} onPointerMove={(event) => { if (lastPoint.current) { const point = pointFor(event); paint(lastPoint.current, point); lastPoint.current = point; } }} onPointerUp={endStroke} onPointerCancel={endStroke} />
+    <div className="mask-editor-controls"><label>브러시 크기 <input type="range" min="2" max="180" value={brushSize} onChange={(event) => setBrushSize(Number(event.target.value))} /><span>{brushSize}px</span></label><label>경도 <input type="range" min="5" max="100" value={hardness} onChange={(event) => setHardness(Number(event.target.value))} /><span>{hardness}%</span></label><button onClick={() => replaceMask(undefined, true)}>전체 선택</button><button onClick={() => replaceMask()}>전체 해제</button><button onClick={() => replaceMask(autoMaskData)}>자동 결과로 되돌리기</button></div>
+  </div>;
+}
+
+function RemoveBackgroundDialog({ layer, onClose, onApply }: { layer: PanelImageLayer; onClose: () => void; onApply: (mask: LayerMask) => void }) {
+  const [candidates, setCandidates] = useState<SegmentationCandidate[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [draft, setDraft] = useState<LayerMask | undefined>(layer.layerMask);
+  const [isDetecting, setIsDetecting] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState<string>();
+  const controller = useRef<AbortController>();
+  const detect = async () => {
+    controller.current?.abort(); const nextController = new AbortController(); controller.current = nextController;
+    setIsDetecting(true); setError(undefined); setProgress(0);
+    try {
+      const detected = await detectForegroundCandidates(layer.imageSrc, setProgress, nextController.signal);
+      const first = detected[0]; const maskData = await combineSegmentationCandidates(first ? [first] : []);
+      setCandidates(detected); setSelectedIds(first ? [first.id] : []);
+      setDraft({ enabled: true, mode: "keep-subject", source: "auto", maskData, width: first.width, height: first.height, feather: 0, expand: 0, smooth: 0, contrast: 0, decontaminateColor: 0, inverted: false });
+    } catch (reason) { if ((reason as Error).name !== "AbortError") setError((reason as Error).message || "자동 누끼에 실패했습니다."); }
+    finally { setIsDetecting(false); }
+  };
+  const chooseCandidate = async (id: string, multi: boolean) => {
+    const next = multi ? (selectedIds.includes(id) ? selectedIds.filter((item) => item !== id) : [...selectedIds, id]) : [id];
+    if (!next.length) return;
+    const chosen = candidates.filter((item) => next.includes(item.id)); const maskData = await combineSegmentationCandidates(chosen);
+    setSelectedIds(next); setDraft((current) => current ? { ...current, maskData, source: "auto" } : current);
+  };
+  const setMaskData = (maskData: string, source: LayerMask["source"]) => setDraft((current) => current ? { ...current, maskData, source } : current);
+  const actualDraft = draft;
+  return <div className="modal-backdrop"><div className="dialog processing-dialog mask-dialog"><div className="dialog-heading"><div><span className="eyebrow">LAYER MASK</span><h2>누끼 / 배경 제거</h2><p>{layer.name} · 현재 선택된 이미지 레이어만 처리합니다.</p></div><button className="icon-button" onClick={onClose}><X size={19} /></button></div>
+    <div className="processing-actions"><button className="primary-button" disabled={isDetecting} onClick={detect}><Sparkles size={16} /> {isDetecting ? `피사체 분석 ${Math.round(progress * 100)}%` : "자동 누끼"}</button>{draft && <><button className={draft.mode === "keep-subject" ? "active-choice" : "subtle-button"} onClick={() => setDraft({ ...draft, mode: "keep-subject" })}>피사체만 남기기</button><button className={draft.mode === "remove-subject" ? "active-choice" : "subtle-button"} onClick={() => setDraft({ ...draft, mode: "remove-subject" })}>피사체 지우기</button><button className="subtle-button" onClick={() => setDraft({ ...draft, inverted: !draft.inverted })}>마스크 반전</button></>}</div>
+    {error && <div className="processing-error">{error}<button onClick={detect}>재시도</button></div>}
+    {candidates.length > 0 && <div className="subject-candidates"><strong>감지된 피사체 · 클릭, Shift+클릭으로 복수 선택</strong><div>{candidates.map((candidate) => <button key={candidate.id} className={selectedIds.includes(candidate.id) ? "selected" : ""} onClick={(event) => chooseCandidate(candidate.id, event.shiftKey)}><img src={candidate.maskData} alt="" /><span>{candidate.label}</span><small>{Math.round(candidate.coverage * 100)}%</small></button>)}</div></div>}
+    {actualDraft ? <><MaskBrushEditor source={layer.imageSrc} maskData={actualDraft.maskData} autoMaskData={candidates.length ? candidates[0].maskData : layer.layerMask?.maskData} onChange={setMaskData} /><div className="mask-adjustments"><label>페더 <input type="range" min="0" max="40" value={actualDraft.feather} onChange={(event) => setDraft({ ...actualDraft, feather: Number(event.target.value) })} /><span>{actualDraft.feather}px</span></label><label>가장자리 확장/축소 <input type="range" min="-20" max="20" value={actualDraft.expand} onChange={(event) => setDraft({ ...actualDraft, expand: Number(event.target.value) })} /><span>{actualDraft.expand}px</span></label><label>매끄럽게 <input type="range" min="0" max="40" value={actualDraft.smooth} onChange={(event) => setDraft({ ...actualDraft, smooth: Number(event.target.value) })} /><span>{actualDraft.smooth}</span></label><label>경계 대비 <input type="range" min="-80" max="140" value={actualDraft.contrast} onChange={(event) => setDraft({ ...actualDraft, contrast: Number(event.target.value) })} /><span>{actualDraft.contrast}</span></label></div></> : <div className="processing-empty">자동 누끼를 실행하면 원본을 보존한 알파 마스크 미리보기를 보여줍니다.</div>}
+    <div className="dialog-actions"><button className="subtle-button" onClick={onClose}>취소</button><button className="primary-button" disabled={!actualDraft || isDetecting} onClick={() => actualDraft && onApply(actualDraft)}>적용</button></div>
+  </div></div>;
+}
+
+function UpscaleDialog({ layer, onClose, onApply }: { layer: PanelImageLayer; onClose: () => void; onApply: (result: { dataUrl: string; width: number; height: number }, options: UpscaleOptions, asNewLayer: boolean) => void }) {
+  const [dimensions, setDimensions] = useState({ width: layer.originalWidth ?? 0, height: layer.originalHeight ?? 0 });
+  const [options, setOptions] = useState<UpscaleOptions>({ scale: 2, strength: 50, imageType: "comic", denoise: true, deblock: true, deblur: true, sharpen: true, preserveLines: true, reduceColorBleed: true, antiAlias: false, preserveColor: true, preserveAlpha: true, range: layer.layerMask?.enabled ? "mask" : "layer", maskData: layer.layerMask?.maskData });
+  const [result, setResult] = useState<{ dataUrl: string; width: number; height: number }>();
+  const [progress, setProgress] = useState<UpscaleProgress>();
+  const [error, setError] = useState<string>();
+  const controller = useRef<AbortController>();
+  useEffect(() => { loadRasterImage(layer.imageSrc).then((image) => setDimensions({ width: image.naturalWidth, height: image.naturalHeight })).catch(() => undefined); }, [layer.imageSrc]);
+  const process = async () => {
+    controller.current?.abort(); const nextController = new AbortController(); controller.current = nextController;
+    setError(undefined); setProgress({ progress: 0, stage: "이미지 데이터 준비", completedTiles: 0, totalTiles: 0 });
+    try { const next = await upscaleService.upscale(layer.imageSrc, options, setProgress, nextController.signal); setResult(next); }
+    catch (reason) { if ((reason as Error).name !== "AbortError") setError((reason as Error).message || "화질 향상에 실패했습니다."); }
+  };
+  const setOption = <K extends keyof UpscaleOptions>(key: K, value: UpscaleOptions[K]) => { setResult(undefined); setOptions((current) => ({ ...current, [key]: value })); };
+  const estimatedMb = Math.round((dimensions.width * options.scale) * (dimensions.height * options.scale) * 4 / 1024 / 1024);
+  return <div className="modal-backdrop"><div className="dialog processing-dialog upscale-dialog"><div className="dialog-heading"><div><span className="eyebrow">PIXEL ENHANCEMENT</span><h2>AI 화질 향상</h2><p>{layer.name} · 원본 {dimensions.width || "…"} × {dimensions.height || "…"} → 결과 {Math.round(dimensions.width * options.scale)} × {Math.round(dimensions.height * options.scale)}px · 약 {estimatedMb}MB</p></div><button className="icon-button" onClick={onClose}><X size={19} /></button></div>
+    <div className="upscale-grid"><label>확대 배율<select value={options.scale} onChange={(event) => setOption("scale", Number(event.target.value))}><option value={1}>1배 화질 개선</option><option value={2}>2배</option><option value={3}>3배</option><option value={4}>4배</option></select></label><label>이미지 유형<select value={options.imageType} onChange={(event) => setOption("imageType", event.target.value as UpscaleImageType)}><option value="auto">자동 감지</option><option value="illustration">일러스트</option><option value="comic">애니메이션·만화</option><option value="photo">실사</option><option value="line-art">선화</option><option value="mono-comic">흑백 만화</option><option value="pixel-art">픽셀 아트</option></select></label><label className="range-row">개선 강도 <input type="range" min="0" max="100" value={options.strength} onChange={(event) => setOption("strength", Number(event.target.value))} /><span>{options.strength}</span></label><label>처리 범위<select value={options.range} onChange={(event) => setOption("range", event.target.value as UpscaleRange)}><option value="layer">레이어 전체</option><option value="mask" disabled={!layer.layerMask?.enabled}>마스크 내부만</option><option value="opaque">투명하지 않은 픽셀만</option></select></label></div>
+    <div className="upscale-checks">{([ ["denoise", "노이즈 제거"], ["deblock", "JPEG 압축 자국 제거"], ["deblur", "흐림 복원"], ["sharpen", "선명도 향상"], ["preserveLines", "선화 보존"], ["reduceColorBleed", "색 번짐 감소"], ["antiAlias", "계단 현상 완화"], ["preserveColor", "색상 유지"], ["preserveAlpha", "투명 배경 유지"] ] as const).map(([key, label]) => <label key={key}><input type="checkbox" checked={Boolean(options[key])} onChange={(event) => setOption(key, event.target.checked)} /> {label}</label>)}</div>
+    <div className="upscale-preview"><div><span>원본</span><img src={layer.imageSrc} alt="원본" /></div><div><span>결과 미리보기</span>{result ? <img src={result.dataUrl} alt="화질 향상 결과" /> : <div className="upscale-preview-placeholder">설정을 고른 뒤 미리보기를 생성하세요.</div>}</div></div>
+    {progress && progress.progress < 1 && <div className="processing-progress"><div><span style={{ width: `${Math.round(progress.progress * 100)}%` }} /></div><span>{progress.stage} · {progress.completedTiles}/{progress.totalTiles} 타일</span><button onClick={() => controller.current?.abort()}>취소</button></div>}{error && <div className="processing-error">{error}</div>}
+    <div className="dialog-actions"><button className="subtle-button" onClick={onClose}>취소</button><button className="subtle-button" disabled={Boolean(progress && progress.progress < 1)} onClick={process}>미리보기 생성</button><button className="primary-button" disabled={!result} onClick={() => result && onApply(result, options, true)}>새 레이어로 생성</button><button className="primary-button" disabled={!result} onClick={() => result && onApply(result, options, false)}>현재 레이어에 적용</button></div>
+  </div></div>;
 }
 
 function ToolButton({
@@ -1348,7 +1598,7 @@ function PanelImageArtwork({ panel, layer, editing, onImageMove, onImageScale, o
   onImageStart: () => void;
   onImageEnd: () => void;
 }) {
-  const image = useRasterImage(layer.imageSrc);
+  const image = useLayerRasterImage(layer);
   if (!image || !layer.visible) return null;
   const points = getPanelPoints(panel);
   const bounds = getPanelBounds(points);
@@ -1396,7 +1646,7 @@ function PanelImageTransformOverlay({ panel, layer, onImageMove, onImageScale, o
   onImageStart: () => void;
   onImageEnd: () => void;
 }) {
-  const image = useRasterImage(layer.imageSrc);
+  const image = useLayerRasterImage(layer);
   if (!image || !layer.visible) return null;
   const panelPosition = getPanelLocalPosition(panel);
   const bounds = getPanelBounds(getPanelPoints(panel));
@@ -1719,22 +1969,24 @@ function TextNode({ element, ...events }: { element: TextElement } & ElementEven
       onTap={choose}
       onDragEnd={(event) => events.onMove(element.id, event.target.x(), event.target.y())}
     >
-      <KonvaText
+      {element.type === "sfx" ? <KonvaShape
+        width={element.width}
+        height={element.height}
+        sceneFunc={(context) => drawSfx((context as unknown as { _context: CanvasRenderingContext2D })._context, element)}
+        hitFunc={(context, shape) => { context.beginPath(); context.rect(0, 0, element.width, Math.max(element.height, element.fontSize)); context.closePath(); context.fillStrokeShape(shape); }}
+      /> : <KonvaText
         text={element.text}
         width={element.width}
         height={element.height}
-        fontFamily={element.fontFamily ?? (element.type === "sfx" ? "Impact, Arial Black, sans-serif" : defaultFontStack)}
+        fontFamily={element.fontFamily ?? defaultFontStack}
         fontSize={element.fontSize}
         fontStyle={element.fontStyle}
         fill={element.textColor ?? element.color}
         stroke={element.strokeColor ?? element.stroke}
-        strokeWidth={element.strokeWidth ?? (element.type === "sfx" ? 2.5 : 0)}
+        strokeWidth={element.strokeWidth ?? 0}
         letterSpacing={element.letterSpacing ?? 0}
-        shadowColor={element.type === "sfx" ? "#1D2030" : undefined}
-        shadowBlur={element.type === "sfx" ? 2 : 0}
-        shadowOffset={{ x: 2, y: 2 }}
         lineHeight={element.lineHeight ?? 1.05}
-      />
+      />}
       {events.selected && !events.preview && <Rect x={-7} y={-7} width={element.width + 14} height={Math.max(element.height, element.fontSize) + 14} stroke="#6257FF" strokeWidth={3} dash={[10, 7]} listening={false} />}
     </Group>
   );
@@ -1983,6 +2235,9 @@ function PropertiesPanel({
   onToggleImageEditing,
   onStartShapeEditing,
   onOpenEffectLibrary,
+  onOpenRemoveBackground,
+  onOpenUpscale,
+  onClose,
   fonts,
 }: {
   element?: ComicElement;
@@ -1994,12 +2249,15 @@ function PropertiesPanel({
   onToggleImageEditing: () => void;
   onStartShapeEditing: () => void;
   onOpenEffectLibrary: () => void;
+  onOpenRemoveBackground: (layer: PanelImageLayer) => void;
+  onOpenUpscale: (layer: PanelImageLayer) => void;
+  onClose: () => void;
   fonts: FontMetadata[];
 }) {
   if (!element) {
     return (
       <aside className="properties-panel empty-properties">
-        <div className="properties-heading"><span>속성</span></div>
+        <div className="properties-heading"><span>속성</span><button className="icon-button adaptive-close-button" aria-label="속성 패널 닫기" onClick={onClose}><X size={17} /></button></div>
         <div className="empty-state"><CircleDot size={30} /><strong>요소를 선택하세요</strong><p>캔버스에서 컷, 말풍선 또는 텍스트를 선택하면 세부 속성을 편집할 수 있습니다.</p></div>
       </aside>
     );
@@ -2018,6 +2276,11 @@ function PropertiesPanel({
     update(withPanelLayers(element, layers, activeLayerId) as Partial<PanelElement>);
   };
   const vectorBubble = element.type === "balloon" && element.style !== "custom" ? vectorBubbleStyleFor(element) : null;
+  const sfxStyle = element.type === "sfx" ? normalizeSfxStyle(element.sfxStyle, element.color) : null;
+  const updateSfxStyle = (patch: Partial<SfxStyle>) => {
+    if (element.type !== "sfx" || !sfxStyle) return;
+    update({ sfxStyle: { ...sfxStyle, ...patch } } as Partial<TextElement>);
+  };
   const updateVectorBubble = (patch: VectorBubbleStyle) => {
     if (element.type !== "balloon") return;
     const next: Partial<BalloonElement> = { vectorStyle: { ...element.vectorStyle, ...patch } };
@@ -2037,7 +2300,7 @@ function PropertiesPanel({
     <aside className="properties-panel">
       <div className="properties-heading">
         <span>{element.type === "panel" ? "컷 속성" : element.type === "balloon" ? "말풍선 속성" : element.type === "sfx" ? "효과음 속성" : "텍스트 속성"}</span>
-        <button className="icon-button danger" onClick={remove} title="삭제"><Trash2 size={17} /></button>
+        <div className="properties-actions"><button className="icon-button adaptive-close-button" aria-label="속성 패널 닫기" onClick={onClose}><X size={17} /></button><button className="icon-button danger" onClick={remove} title="삭제"><Trash2 size={17} /></button></div>
       </div>
       <section className="property-section">
         <h3>위치 및 크기</h3>
@@ -2065,6 +2328,8 @@ function PropertiesPanel({
               {imageEditing && <p className="image-transform-note">반투명 원본 이미지를 좌클릭으로 끌어 이동하고, 오른쪽 아래 핸들로 비율을 유지한 채 확대·축소하세요.</p>}
               <div className="field-grid single-top-gap"><Field label="레이어 불투명도" value={selectedContentLayer.opacity * 100} min={0} max={100} onChange={(value) => updatePanelLayers(contentLayers.map((layer) => layer.id === selectedContentLayer.id ? { ...layer, opacity: value / 100 } : layer), selectedContentLayer.id)} suffix="%" /><Field label="이미지 확대" value={selectedContentLayer.scale * 100} min={25} max={400} onChange={(value) => updatePanelLayers(contentLayers.map((layer) => layer.id === selectedContentLayer.id && layer.type === "image" ? { ...layer, scale: value / 100 } : layer), selectedContentLayer.id)} suffix="%" /></div>
               <label className="field single-top-gap"><span>이미지 맞춤</span><select value={selectedContentLayer.fitMode} onChange={(event) => updatePanelLayers(contentLayers.map((layer) => layer.id === selectedContentLayer.id && layer.type === "image" ? { ...layer, fitMode: event.target.value as PanelImageLayer["fitMode"] } : layer), selectedContentLayer.id)}><option value="cover">칸 채우기</option><option value="contain">이미지 전체 보기</option><option value="free">자유 배치</option></select></label>
+              <div className="image-ai-actions"><button className="subtle-button" onClick={() => onOpenRemoveBackground(selectedContentLayer)}><Sparkles size={15} /> 누끼 / 배경 제거</button><button className="subtle-button" onClick={() => onOpenUpscale(selectedContentLayer)}><ImagePlus size={15} /> 화질 향상</button></div>
+              {selectedContentLayer.layerMask && <div className="layer-mask-summary"><span>마스크</span><small>{selectedContentLayer.layerMask.enabled ? selectedContentLayer.layerMask.mode === "keep-subject" ? "피사체만 남기기" : "피사체 지우기" : "일시적으로 꺼짐"}</small><button onClick={() => updatePanelLayers(contentLayers.map((item) => item.id === selectedContentLayer.id && item.type === "image" && item.layerMask ? { ...item, layerMask: { ...item.layerMask, enabled: !item.layerMask.enabled } } : item), selectedContentLayer.id)}>{selectedContentLayer.layerMask.enabled ? "끄기" : "켜기"}</button><button onClick={() => updatePanelLayers(contentLayers.map((item) => item.id === selectedContentLayer.id && item.type === "image" ? { ...item, layerMask: undefined } : item), selectedContentLayer.id)}>마스크 삭제</button></div>}
               <button className="subtle-button" onClick={() => updatePanelLayers(contentLayers.map((layer) => layer.id === selectedContentLayer.id && layer.type === "image" ? { ...layer, offsetX: 0, offsetY: 0, scale: 1, rotation: 0, fitMode: "cover" } : layer), selectedContentLayer.id)}>이미지 변형 초기화</button>
             </>}
             {selectedContentLayer?.type === "effect" && <>
@@ -2156,11 +2421,54 @@ function PropertiesPanel({
           </section>
           <section className="property-section">
             <h3>글자 스타일</h3>
-            <div className="field-grid"><Field label="글자 크기" value={element.fontSize} min={8} max={150} onChange={(fontSize) => update({ fontSize } as Partial<TextElement>)} suffix="px" /><ColorField label="색상" value={element.color} onChange={(color) => update({ color } as Partial<TextElement>)} /></div>
-            <FontPicker fonts={fonts} fontId={element.fontId} fontFamily={element.fontFamily} onChange={(font) => update({ fontId: font.fontId, fontFamily: font.fontFamily } as Partial<TextElement>)} />
+            <div className="field-grid"><Field label="글자 크기" value={element.fontSize} min={8} max={150} onChange={(fontSize) => update({ fontSize } as Partial<TextElement>)} suffix="px" /><ColorField label="색상" value={element.color} onChange={(color) => { if (element.type === "sfx") { const style = normalizeSfxStyle(element.sfxStyle, element.color); update({ color, sfxStyle: { ...style, fill: { ...style.fill, color } } } as Partial<TextElement>); } else update({ color } as Partial<TextElement>); }} /></div>
+            <FontPicker fonts={fonts} fontId={element.fontId} fontFamily={element.fontFamily} onChange={(font) => update({ fontId: font.fontId, fontFamily: font.fontFamily, fontVectorData: element.type === "sfx" ? font.fontData : undefined } as Partial<TextElement>)} />
             <div className="field-grid single-top-gap"><Field label="자간" value={element.letterSpacing ?? 0} min={-10} max={30} onChange={(letterSpacing) => update({ letterSpacing } as Partial<TextElement>)} suffix="px" /><Field label="줄 간격" value={element.lineHeight ?? 1.05} min={.7} max={3} step={.05} onChange={(lineHeight) => update({ lineHeight } as Partial<TextElement>)} /></div>
             <select className="single-top-gap" value={element.fontStyle} onChange={(event) => update({ fontStyle: event.target.value } as Partial<TextElement>)}><option value="normal">보통</option><option value="bold">굵게</option><option value="italic">기울임</option><option value="bold italic">굵게 기울임</option></select>
           </section>
+          {element.type === "sfx" && sfxStyle && <>
+            <section className="property-section sfx-style-section">
+              <h3>효과음 프리셋</h3>
+              <label className="field"><span>스타일</span><select value={sfxStyle.preset} onChange={(event) => { const next = applySfxPreset(event.target.value, element.color); update({ color: next.fill.color, sfxStyle: next } as Partial<TextElement>); }}>{SFX_PRESETS.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></label>
+              <div className="field-grid single-top-gap"><label className="field"><span>채우기</span><select value={sfxStyle.fill.type} onChange={(event) => updateSfxStyle({ fill: { ...sfxStyle.fill, type: event.target.value as SfxStyle["fill"]["type"] } })}><option value="solid">단색</option><option value="gradient">그라데이션</option></select></label><Field label="그라데이션 각도" value={sfxStyle.fill.angle} min={0} max={360} onChange={(angle) => updateSfxStyle({ fill: { ...sfxStyle.fill, angle } })} suffix="°" /></div>
+              <div className="color-row single-top-gap">{sfxStyle.fill.type === "gradient" ? <><ColorField label="시작색" value={sfxStyle.fill.from} onChange={(from) => updateSfxStyle({ fill: { ...sfxStyle.fill, from } })} /><ColorField label="끝색" value={sfxStyle.fill.to} onChange={(to) => updateSfxStyle({ fill: { ...sfxStyle.fill, to } })} /></> : <ColorField label="채우기 색" value={sfxStyle.fill.color} onChange={(color) => update({ color, sfxStyle: { ...sfxStyle, fill: { ...sfxStyle.fill, color } } } as Partial<TextElement>)} />}</div>
+            </section>
+            <section className="property-section sfx-style-section">
+              <h3>외곽선 레이어 <button className="mini-inline-button" onClick={() => updateSfxStyle({ strokes: [...sfxStyle.strokes, { id: uid(), enabled: true, color: "#FFFFFF", width: 4, opacity: 1, align: "outside", join: "round", cap: "round", miterLimit: 4, offsetX: 0, offsetY: 0 }] })}>+ 추가</button></h3>
+              <div className="sfx-layer-list">{sfxStyle.strokes.length ? sfxStyle.strokes.map((stroke, index) => <div className="sfx-layer-row" key={stroke.id}><label><input type="checkbox" checked={stroke.enabled} onChange={(event) => updateSfxStyle({ strokes: sfxStyle.strokes.map((item) => item.id === stroke.id ? { ...item, enabled: event.target.checked } : item) })} /> 외곽선 {index + 1}</label><ColorField label="색" value={stroke.color} onChange={(color) => updateSfxStyle({ strokes: sfxStyle.strokes.map((item) => item.id === stroke.id ? { ...item, color } : item) })} /><Field label="두께" value={stroke.width} min={0} max={60} step={.5} onChange={(width) => updateSfxStyle({ strokes: sfxStyle.strokes.map((item) => item.id === stroke.id ? { ...item, width } : item) })} suffix="px" /><button className="icon-button danger" onClick={() => updateSfxStyle({ strokes: sfxStyle.strokes.filter((item) => item.id !== stroke.id) })} title="외곽선 삭제"><X size={14} /></button></div>) : <p className="hierarchy-note">외곽선이 없습니다.</p>}</div>
+            </section>
+            <section className="property-section sfx-style-section">
+              <h3>그림자 레이어 <button className="mini-inline-button" onClick={() => updateSfxStyle({ shadows: [...sfxStyle.shadows, { id: uid(), enabled: true, type: "hard", color: "#171923", opacity: .8, offsetX: 9, offsetY: 10, blur: 10, angle: 30, distance: 100, steps: 18, fade: true }] })}>+ 추가</button></h3>
+              <div className="sfx-layer-list">{sfxStyle.shadows.length ? sfxStyle.shadows.map((shadow, index) => <div className="sfx-layer-row sfx-shadow-row" key={shadow.id}><label><input type="checkbox" checked={shadow.enabled} onChange={(event) => updateSfxStyle({ shadows: sfxStyle.shadows.map((item) => item.id === shadow.id ? { ...item, enabled: event.target.checked } : item) })} /> 그림자 {index + 1}</label><select value={shadow.type} onChange={(event) => updateSfxStyle({ shadows: sfxStyle.shadows.map((item) => item.id === shadow.id ? { ...item, type: event.target.value as SfxStyle["shadows"][number]["type"] } : item) })}><option value="hard">하드</option><option value="soft">소프트</option><option value="long">긴 그림자</option></select><ColorField label="색" value={shadow.color} onChange={(color) => updateSfxStyle({ shadows: sfxStyle.shadows.map((item) => item.id === shadow.id ? { ...item, color } : item) })} /><Field label={shadow.type === "long" ? "길이" : "X"} value={shadow.type === "long" ? shadow.distance : shadow.offsetX} min={shadow.type === "long" ? 0 : -120} max={shadow.type === "long" ? 400 : 120} onChange={(value) => updateSfxStyle({ shadows: sfxStyle.shadows.map((item) => item.id === shadow.id ? shadow.type === "long" ? { ...item, distance: value } : { ...item, offsetX: value } : item) })} suffix="px" /><Field label={shadow.type === "long" ? "각도" : "Y"} value={shadow.type === "long" ? shadow.angle : shadow.offsetY} min={shadow.type === "long" ? 0 : -120} max={shadow.type === "long" ? 360 : 120} onChange={(value) => updateSfxStyle({ shadows: sfxStyle.shadows.map((item) => item.id === shadow.id ? shadow.type === "long" ? { ...item, angle: value } : { ...item, offsetY: value } : item) })} suffix={shadow.type === "long" ? "°" : "px"} /><button className="icon-button danger" onClick={() => updateSfxStyle({ shadows: sfxStyle.shadows.filter((item) => item.id !== shadow.id) })} title="그림자 삭제"><X size={14} /></button></div>) : <p className="hierarchy-note">그림자가 없습니다.</p>}</div>
+            </section>
+            <section className="property-section sfx-style-section">
+              <h3>입체 · 발광</h3>
+              <div className="effect-heading"><label><input type="checkbox" checked={sfxStyle.extrude.enabled} onChange={(event) => updateSfxStyle({ extrude: { ...sfxStyle.extrude, enabled: event.target.checked } })} /> 3D 입체</label><ColorField label="측면색" value={sfxStyle.extrude.color} onChange={(color) => updateSfxStyle({ extrude: { ...sfxStyle.extrude, color } })} /></div>
+              <div className="field-grid single-top-gap"><Field label="깊이" value={sfxStyle.extrude.depth} min={0} max={80} onChange={(depth) => updateSfxStyle({ extrude: { ...sfxStyle.extrude, depth } })} suffix="px" /><Field label="방향" value={sfxStyle.extrude.angle} min={0} max={360} onChange={(angle) => updateSfxStyle({ extrude: { ...sfxStyle.extrude, angle } })} suffix="°" /></div>
+              <div className="effect-heading single-top-gap"><label><input type="checkbox" checked={sfxStyle.glow.enabled} onChange={(event) => updateSfxStyle({ glow: { ...sfxStyle.glow, enabled: event.target.checked } })} /> 외부 발광</label><ColorField label="발광색" value={sfxStyle.glow.color} onChange={(color) => updateSfxStyle({ glow: { ...sfxStyle.glow, color } })} /></div>
+              <div className="field-grid single-top-gap"><Field label="발광" value={sfxStyle.glow.blur} min={0} max={80} onChange={(blur) => updateSfxStyle({ glow: { ...sfxStyle.glow, blur } })} suffix="px" /><Field label="강도" value={sfxStyle.glow.intensity * 100} min={0} max={200} onChange={(intensity) => updateSfxStyle({ glow: { ...sfxStyle.glow, intensity: intensity / 100 } })} suffix="%" /></div>
+              <div className="effect-heading single-top-gap"><label><input type="checkbox" checked={sfxStyle.neon.enabled} onChange={(event) => updateSfxStyle({ neon: { ...sfxStyle.neon, enabled: event.target.checked } })} /> 네온</label><ColorField label="네온색" value={sfxStyle.neon.color} onChange={(color) => updateSfxStyle({ neon: { ...sfxStyle.neon, color } })} /></div>
+              <div className="effect-heading single-top-gap"><label><input type="checkbox" checked={sfxStyle.innerShadow.enabled} onChange={(event) => updateSfxStyle({ innerShadow: { ...sfxStyle.innerShadow, enabled: event.target.checked } })} /> 내부 그림자</label><ColorField label="그림자색" value={sfxStyle.innerShadow.color} onChange={(color) => updateSfxStyle({ innerShadow: { ...sfxStyle.innerShadow, color } })} /></div>
+              <div className="field-grid single-top-gap"><Field label="X 오프셋" value={sfxStyle.innerShadow.offsetX} min={-40} max={40} onChange={(offsetX) => updateSfxStyle({ innerShadow: { ...sfxStyle.innerShadow, offsetX } })} suffix="px" /><Field label="Y 오프셋" value={sfxStyle.innerShadow.offsetY} min={-40} max={40} onChange={(offsetY) => updateSfxStyle({ innerShadow: { ...sfxStyle.innerShadow, offsetY } })} suffix="px" /></div>
+            </section>
+            <section className="property-section sfx-style-section">
+              <h3>곡선 · 변형</h3>
+              <div className="field-grid"><label className="field"><span>곡선</span><select value={sfxStyle.curve.mode} onChange={(event) => updateSfxStyle({ curve: { ...sfxStyle.curve, mode: event.target.value as SfxStyle["curve"]["mode"] } })}><option value="none">없음</option><option value="arc-up">위 아치</option><option value="arc-down">아래 아치</option><option value="wave">물결</option><option value="zigzag">지그재그</option></select></label><Field label="곡률" value={sfxStyle.curve.amount * 100} min={0} max={200} onChange={(amount) => updateSfxStyle({ curve: { ...sfxStyle.curve, amount: amount / 100 } })} suffix="%" /></div>
+              <div className="field-grid single-top-gap"><Field label="가로 배율" value={sfxStyle.transform.scaleX * 100} min={30} max={300} onChange={(scaleX) => updateSfxStyle({ transform: { ...sfxStyle.transform, scaleX: scaleX / 100 } })} suffix="%" /><Field label="세로 배율" value={sfxStyle.transform.scaleY * 100} min={30} max={300} onChange={(scaleY) => updateSfxStyle({ transform: { ...sfxStyle.transform, scaleY: scaleY / 100 } })} suffix="%" /></div>
+              <div className="field-grid single-top-gap"><Field label="기울기 X" value={sfxStyle.transform.skewX} min={-60} max={60} onChange={(skewX) => updateSfxStyle({ transform: { ...sfxStyle.transform, skewX } })} suffix="°" /><Field label="기울기 Y" value={sfxStyle.transform.skewY} min={-60} max={60} onChange={(skewY) => updateSfxStyle({ transform: { ...sfxStyle.transform, skewY } })} suffix="°" /></div>
+              <button className="subtle-button single-top-gap" onClick={() => update({ sfxStyle: createSfxStyle("battle", element.color) } as Partial<TextElement>)}>효과음 스타일 초기화</button>
+            </section>
+          </>}
+          {element.type === "sfx" && <SfxFullControls
+            element={element}
+            onUpdate={(patch) => update(patch as Partial<TextElement>)}
+            onApplyPreset={(preset) => {
+              const next = applySfxPreset(preset, element.color);
+              const presetInfo = SFX_PRESETS.find((item) => item.id === preset);
+              const font = presetInfo ? getSfxPreset(preset) : undefined;
+              update({ color: next.fill.color, sfxStyle: { ...next, vector: { enabled: false } }, fontId: font?.fontId ?? element.fontId, fontFamily: font?.fontFamily ?? element.fontFamily, fontVectorData: undefined } as Partial<TextElement>);
+            }}
+          />}
         </>
       )}
     </aside>
@@ -2566,7 +2874,7 @@ function LayerTree({
 }) {
   const panels = getPanelElements(page).reverse();
   const looseElements = page.elements.filter((element) => element.type !== "panel").reverse();
-  return <div className="layers-tree">{panels.map((panel) => <div className={`layer-row layer-tree-row ${selectedId === panel.id ? "selected" : ""} ${!panel.visible ? "muted" : ""}`} key={panel.id} onClick={() => onSelect(panel.id)}><span className="tree-spacer" /><button onClick={(event) => { event.stopPropagation(); onToggleVisibility(panel.id); }} title="표시/숨기기">{panel.visible ? <span className="eye">◉</span> : <span className="eye off">○</span>}</button><span className="layer-icon panel"><Square size={14} /></span><strong>{panel.name}</strong>{panel.locked && <Lock size={12} />}<div className="layer-controls"><button title="아래로" onClick={(event) => { event.stopPropagation(); onMoveLayer(panel.id, "down"); }}><Minus size={13} /></button><button title="위로" onClick={(event) => { event.stopPropagation(); onMoveLayer(panel.id, "up"); }}><Plus size={13} /></button></div></div>)}{looseElements.map((element) => <div key={element.id} className={`layer-row layer-tree-row ${selectedId === element.id ? "selected" : ""}`} onClick={() => onSelect(element.id)}><span className="tree-spacer" /><button onClick={(event) => { event.stopPropagation(); onToggleVisibility(element.id); }} title="표시/숨기기">{element.visible ? <span className="eye">◉</span> : <span className="eye off">○</span>}</button><span className={`layer-icon ${element.type}`}>{element.type === "balloon" ? <CircleDot size={14} /> : element.type === "sfx" ? <Volume2 size={14} /> : <Type size={14} />}</span><strong>{element.name}</strong>{element.locked && <Lock size={12} />}<div className="layer-controls"><button title="아래로" onClick={(event) => { event.stopPropagation(); onMoveLayer(element.id, "down"); }}><Minus size={13} /></button><button title="위로" onClick={(event) => { event.stopPropagation(); onMoveLayer(element.id, "up"); }}><Plus size={13} /></button></div></div>)}</div>;
+  return <div className="layers-tree">{panels.map((panel) => <div className={`layer-row layer-tree-row ${selectedId === panel.id ? "selected" : ""} ${!panel.visible ? "muted" : ""}`} key={panel.id} onClick={() => onSelect(panel.id)}><span className="tree-spacer" /><button onClick={(event) => { event.stopPropagation(); onToggleVisibility(panel.id); }} title="표시/숨기기">{panel.visible ? <span className="eye">◉</span> : <span className="eye off">○</span>}</button><span className="layer-icon panel"><Square size={14} /></span><strong>{panel.name}</strong>{panelImageLayers(panel).some((layer) => layer.layerMask) && <span className="mask-badge" title="누끼 마스크가 적용된 이미지 레이어">◐</span>}{panel.locked && <Lock size={12} />}<div className="layer-controls"><button title="아래로" onClick={(event) => { event.stopPropagation(); onMoveLayer(panel.id, "down"); }}><Minus size={13} /></button><button title="위로" onClick={(event) => { event.stopPropagation(); onMoveLayer(panel.id, "up"); }}><Plus size={13} /></button></div></div>)}{looseElements.map((element) => <div key={element.id} className={`layer-row layer-tree-row ${selectedId === element.id ? "selected" : ""}`} onClick={() => onSelect(element.id)}><span className="tree-spacer" /><button onClick={(event) => { event.stopPropagation(); onToggleVisibility(element.id); }} title="표시/숨기기">{element.visible ? <span className="eye">◉</span> : <span className="eye off">○</span>}</button><span className={`layer-icon ${element.type}`}>{element.type === "balloon" ? <CircleDot size={14} /> : element.type === "sfx" ? <Volume2 size={14} /> : <Type size={14} />}</span><strong>{element.name}</strong>{element.locked && <Lock size={12} />}<div className="layer-controls"><button title="아래로" onClick={(event) => { event.stopPropagation(); onMoveLayer(element.id, "down"); }}><Minus size={13} /></button><button title="위로" onClick={(event) => { event.stopPropagation(); onMoveLayer(element.id, "up"); }}><Plus size={13} /></button></div></div>)}</div>;
 }
 
 function App() {
@@ -2592,6 +2900,8 @@ function App() {
   const [effectLibraryPanelId, setEffectLibraryPanelId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{ panelId: string; x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
+  const [processingTarget, setProcessingTarget] = useState<{ panelId: string; layerId: string } | null>(null);
+  const [adaptivePanel, setAdaptivePanel] = useState<AdaptivePanel>(null);
   const [viewMode, setViewMode] = useState<EditorViewMode>("edit-page");
   const [previewZoom, setPreviewZoom] = useState(.55);
   const [continuousGapMode, setContinuousGapMode] = useState<"separated" | "joined">("separated");
@@ -2603,6 +2913,9 @@ function App() {
   const [isExporting, setIsExporting] = useState(false);
   const [toast, setToast] = useState("저장됨 · 방금 전");
   const stageRef = useRef<KonvaStage>(null!);
+  const clipboardRef = useRef<ComicElement[]>([]);
+  const clipboardPasteCountRef = useRef(0);
+  const [clipboardCount, setClipboardCount] = useState(0);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const bubbleInputRef = useRef<HTMLInputElement>(null);
   const fontInputRef = useRef<HTMLInputElement>(null);
@@ -2610,7 +2923,14 @@ function App() {
   const panelInteractionSnapshot = useRef<Project | null>(null);
   const page = getActivePage(project, currentPageId);
   const selected = page.elements.find((element) => element.id === selectedId);
+  const processingLayer = useMemo(() => {
+    if (!processingTarget) return undefined;
+    const targetPage = project.pages.find((item) => item.elements.some((element) => element.id === processingTarget.panelId));
+    const panel = targetPage?.elements.find((element): element is PanelElement => element.id === processingTarget.panelId && element.type === "panel");
+    return panelLayersFor(panel ?? ({} as PanelElement)).find((layer): layer is PanelImageLayer => layer.id === processingTarget.layerId && layer.type === "image");
+  }, [processingTarget, project.pages]);
   const effectLibraryOpen = selected?.type === "panel" && effectLibraryPanelId === selected.id;
+  const toggleAdaptivePanel = (panel: Exclude<AdaptivePanel, null>) => setAdaptivePanel((current) => current === panel ? null : panel);
   const enterReadOnlyPreview = (mode: "webtoon-preview" | "page-overview") => {
     setSelectedId(null);
     setSelectedPanelIds([]);
@@ -2618,6 +2938,7 @@ function App() {
     setSelectedVertex(null);
     setImageEditingPanelId(null);
     setContextMenu(null);
+    setAdaptivePanel(null);
     setViewMode(mode);
   };
   const selectCanvasElement = useCallback((id: string | null, multi = false) => {
@@ -2643,8 +2964,15 @@ function App() {
   }, [imageEditingPanelId, page.elements, shapeEditingPanelId]);
 
   useEffect(() => {
-    localStorage.setItem("cut-studio-project", JSON.stringify(project));
-    setToast("저장됨 · 방금 전");
+    try {
+      localStorage.setItem("cut-studio-project", JSON.stringify(project));
+      setToast("저장됨 · 방금 전");
+    } catch (error) {
+      // A 2–4x PNG can exceed localStorage's small quota.  This must never take
+      // down the editor; the project remains open and can be saved as a file.
+      setToast("고해상도 결과가 브라우저 자동 저장 한도를 넘었습니다 · 프로젝트 저장으로 파일을 보관하세요");
+      console.warn("자동 저장 공간이 부족합니다.", error);
+    }
   }, [project]);
 
   useEffect(() => {
@@ -2709,6 +3037,62 @@ function App() {
       active.elements = active.elements.map((element) => element.id === id ? next : element);
     });
   }, [currentPageId, mutate]);
+
+  const openLayerProcessing = (nextDialog: Extract<Dialog, "remove-background" | "upscale">, layer: PanelImageLayer) => {
+    if (selected?.type !== "panel") { setToast("이미지 레이어가 들어 있는 컷을 먼저 선택하세요"); return; }
+    setProcessingTarget({ panelId: selected.id, layerId: layer.id });
+    setDialog(nextDialog);
+  };
+
+  const applyLayerMask = (mask: LayerMask) => {
+    if (!processingTarget) return;
+    mutate((draft) => {
+      const active = draft.pages.flatMap((item) => item.elements).find((element): element is PanelElement => element.id === processingTarget.panelId && element.type === "panel");
+      if (!active) return;
+      const layers = panelLayersFor(active).map((layer) => layer.id === processingTarget.layerId && layer.type === "image" ? { ...layer, layerMask: mask } : layer);
+      Object.assign(active, withPanelLayers(active, layers, processingTarget.layerId));
+    });
+    setDialog(null); setProcessingTarget(null); setToast("누끼 마스크를 레이어에 적용했습니다 · 원본 이미지는 그대로 보존됩니다");
+  };
+
+  const applyUpscale = async (result: { dataUrl: string; width: number; height: number }, options: UpscaleOptions, asNewLayer: boolean) => {
+    if (!processingTarget) return;
+    const target = processingTarget;
+    const layer = processingLayer;
+    if (!layer) { setToast("처리 중인 이미지 레이어를 찾지 못했습니다"); return; }
+    try {
+      // Unmount the preview (which holds another copy of the data URL) before
+      // replacing the layer. This avoids a large transient memory spike.
+      setDialog(null); setProcessingTarget(null);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const scaledMask = layer.layerMask ? await scaleMaskData(layer.layerMask, result.width, result.height) : undefined;
+      mutate((draft) => {
+        const panel = draft.pages.flatMap((item) => item.elements).find((element): element is PanelElement => element.id === target.panelId && element.type === "panel");
+        if (!panel) return;
+        const layers = [...panelLayersFor(panel)]; const index = layers.findIndex((item) => item.id === target.layerId && item.type === "image");
+        if (index < 0 || layers[index].type !== "image") return;
+        const sourceLayer = layers[index] as PanelImageLayer;
+        const enhanced: PanelImageLayer = {
+          ...sourceLayer,
+          id: asNewLayer ? uid() : sourceLayer.id,
+          name: asNewLayer ? `${sourceLayer.name} - 화질 향상 ${options.scale}x` : sourceLayer.name,
+          imageSrc: result.dataUrl,
+          imageAssetId: undefined,
+          originalImageSrc: sourceLayer.originalImageSrc ?? sourceLayer.imageSrc,
+          originalWidth: sourceLayer.originalWidth ?? result.width / options.scale,
+          originalHeight: sourceLayer.originalHeight ?? result.height / options.scale,
+          layerMask: scaledMask,
+          upscaleMetadata: { scale: options.scale, imageType: options.imageType, strength: options.strength, appliedAt: Date.now(), sourceLayerId: asNewLayer ? sourceLayer.id : undefined },
+        };
+        if (asNewLayer) layers.splice(index, 0, enhanced); else layers[index] = enhanced;
+        Object.assign(panel, withPanelLayers(panel, layers, enhanced.id));
+      });
+      setToast(asNewLayer ? `화질 향상 ${options.scale}x 결과를 새 이미지 레이어로 생성했습니다` : `현재 이미지 레이어에 화질 향상 ${options.scale}x를 적용했습니다`);
+    } catch (error) {
+      console.error("화질 향상 적용 실패", error);
+      setToast(`화질 향상을 적용하지 못했습니다: ${error instanceof Error ? error.message : "알 수 없는 오류"}`);
+    }
+  };
 
   const beginPanelInteraction = useCallback(() => {
     if (!panelInteractionSnapshot.current) panelInteractionSnapshot.current = clone(project);
@@ -2882,7 +3266,10 @@ function App() {
     balloon.vectorStyle = vectorBubbleStyleFor(balloon);
     addElement(balloon);
   };
-  const addText = (type: "text" | "sfx") => addElement({ id: uid(), type, name: type === "sfx" ? "효과음 · 쾅" : "텍스트", x: 280, y: 300, width: 260, height: type === "sfx" ? 90 : 55, rotation: type === "sfx" ? -8 : 0, opacity: 1, visible: true, locked: false, text: type === "sfx" ? "쾅!" : "텍스트를 입력하세요", color: type === "sfx" ? "#EF557B" : "#252936", stroke: type === "sfx" ? "#FFFFFF" : undefined, fontSize: type === "sfx" ? 72 : 30, fontStyle: type === "sfx" ? "bold" : "normal", fontId: type === "sfx" ? "do-hyeon" : "noto-sans-kr", fontFamily: type === "sfx" ? "Do Hyeon" : "Noto Sans KR" });
+  const addText = (type: "text" | "sfx") => {
+    const color = type === "sfx" ? "#EF557B" : "#252936";
+    addElement({ id: uid(), type, name: type === "sfx" ? "효과음 · 쾅" : "텍스트", x: 280, y: 300, width: 260, height: type === "sfx" ? 90 : 55, rotation: type === "sfx" ? -8 : 0, opacity: 1, visible: true, locked: false, text: type === "sfx" ? "쾅!" : "텍스트를 입력하세요", color, stroke: type === "sfx" ? "#FFFFFF" : undefined, fontSize: type === "sfx" ? 72 : 30, fontStyle: type === "sfx" ? "bold" : "normal", fontId: type === "sfx" ? "do-hyeon" : "noto-sans-kr", fontFamily: type === "sfx" ? "Do Hyeon" : "Noto Sans KR", sfxStyle: type === "sfx" ? createSfxStyle("battle", color) : undefined });
+  };
 
   const applyTemplate = (template: "2" | "3" | "4") => {
     const create = (index: number, x: number, y: number, width: number, height: number): PanelElement => ({ ...newPanel(index, x, y), name: `컷 ${index}`, width, height, fill: "#E6E9F0" });
@@ -2902,6 +3289,44 @@ function App() {
   };
 
   const deleteSelected = () => { if (selectedId) requestDeleteElement(selectedId); };
+
+  const copySelectedElements = useCallback(() => {
+    const ids = selectedPanelIds.length ? selectedPanelIds : selectedId ? [selectedId] : [];
+    const elements = page.elements.filter((element) => ids.includes(element.id));
+    if (!elements.length) {
+      setToast("복사할 요소를 먼저 선택하세요");
+      return;
+    }
+    clipboardRef.current = elements.map((element) => clone(element));
+    clipboardPasteCountRef.current = 0;
+    setClipboardCount(elements.length);
+    setToast(`${elements.length}개 요소를 복사했습니다 · Ctrl+V로 붙여넣기`);
+  }, [page.elements, selectedId, selectedPanelIds]);
+
+  const pasteClipboard = useCallback(() => {
+    const clipboard = clipboardRef.current;
+    if (!clipboard.length) {
+      setToast("붙여넣을 요소가 없습니다 · 먼저 Ctrl+C로 복사하세요");
+      return;
+    }
+    const offset = 24 * (clipboardPasteCountRef.current + 1);
+    const pasted = clipboard.map((element) => {
+      const source = clone(element);
+      if (source.type === "panel") {
+        const position = getPanelLocalPosition(source);
+        return withPanelLocalPosition({ ...source, id: uid(), name: `${source.name} 복사본`, parentPanelId: undefined, childPanelIds: [] }, position.x + offset, position.y + offset);
+      }
+      return { ...source, id: uid(), name: `${source.name} 복사본`, x: source.x + offset, y: source.y + offset } as ComicElement;
+    });
+    mutate((draft) => getActivePage(draft, currentPageId).elements.push(...pasted));
+    clipboardPasteCountRef.current += 1;
+    setSelectedId(pasted[pasted.length - 1]?.id ?? null);
+    setSelectedPanelIds(pasted.filter((element): element is PanelElement => element.type === "panel").map((element) => element.id));
+    setShapeEditingPanelId(null);
+    setImageEditingPanelId(null);
+    setSelectedVertex(null);
+    setToast(`${pasted.length}개 요소를 붙여넣었습니다`);
+  }, [currentPageId, mutate]);
 
   const duplicateSelected = useCallback(() => {
     if (!selected) return;
@@ -3186,6 +3611,9 @@ function App() {
   useEffect(() => {
     const keys = (event: KeyboardEvent) => {
       if ((event.target as HTMLElement)?.tagName === "INPUT" || (event.target as HTMLElement)?.tagName === "TEXTAREA") return;
+      const modifier = event.ctrlKey || event.metaKey;
+      if (modifier && event.key.toLowerCase() === "c") { event.preventDefault(); copySelectedElements(); return; }
+      if (modifier && event.key.toLowerCase() === "v") { event.preventDefault(); pasteClipboard(); return; }
       if (event.ctrlKey && event.key.toLowerCase() === "z") { event.preventDefault(); event.shiftKey ? redo() : undo(); }
       if (event.ctrlKey && event.key.toLowerCase() === "s") { event.preventDefault(); setToast("자동 저장되었습니다"); }
       if (event.ctrlKey && event.key.toLowerCase() === "d") { event.preventDefault(); duplicateSelected(); }
@@ -3198,7 +3626,7 @@ function App() {
     };
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
-  }, [deleteSelected, duplicateSelected, redo, removeSelectedVertex, undo, viewMode]);
+  }, [copySelectedElements, deleteSelected, duplicateSelected, pasteClipboard, redo, removeSelectedVertex, undo, viewMode]);
 
   const applyComicEffect = useCallback((preset: string) => {
     const panel = page.elements.find((element): element is PanelElement => element.id === effectLibraryPanelId && element.type === "panel");
@@ -3212,22 +3640,24 @@ function App() {
   }, [effectLibraryPanelId, page.elements, updateElement]);
 
   return (
-    <main className={`app-shell ${viewMode === "edit-page" ? "" : "previewing"}`}>
+    <main className={`app-shell ${viewMode === "edit-page" ? "" : "previewing"} ${adaptivePanel ? `adaptive-panel-${adaptivePanel}` : ""}`}>
       <header className="topbar">
         <div className="brand"><span className="brand-mark"><PanelTop size={20} /></span><span>컷스튜디오</span><small>BETA</small></div>
         <nav className="menu-nav"><button onClick={() => setDialog("new")}>새 프로젝트</button><button onClick={() => setDialog("export")}>현재 페이지 내보내기</button><button onClick={() => setDialog("webtoon-export")}>웹툰으로 내보내기</button><button onClick={saveProjectFile}>프로젝트 저장</button></nav>
         <div className="project-title"><span className="project-dot" />{project.name}</div>
-        <div className="top-actions"><span className="save-status"><span />{toast}</span><button className="top-icon" onClick={undo} disabled={!past.length} title="실행 취소"><Undo2 size={18} /></button><button className="top-icon" onClick={redo} disabled={!future.length} title="다시 실행"><Redo2 size={18} /></button><button className="top-button" onClick={() => setDialog("fonts")}><Type size={16} /> 폰트</button><button className="top-button" onClick={() => enterReadOnlyPreview("page-overview")}><Grid2X2 size={16} /> 전체보기</button><button className="top-button" onClick={() => enterReadOnlyPreview("webtoon-preview")}><MonitorPlay size={16} /> 이어보기</button><button className="primary-button top-export" onClick={() => setDialog("export")}><Download size={16} /> 내보내기</button></div>
+        <div className="top-actions"><span className="save-status"><span />{toast}</span><button className="top-icon" onClick={undo} disabled={!past.length} title="실행 취소"><Undo2 size={18} /></button><button className="top-icon" onClick={redo} disabled={!future.length} title="다시 실행"><Redo2 size={18} /></button><button className="top-icon" onClick={copySelectedElements} disabled={!selected && !selectedPanelIds.length} title="복사 (Ctrl+C)" aria-label="복사"><Copy size={18} /></button><button className="top-icon" onClick={pasteClipboard} disabled={!clipboardCount} title="붙여넣기 (Ctrl+V)" aria-label="붙여넣기"><ClipboardPaste size={18} /></button><button className="top-button" onClick={() => setDialog("fonts")}><Type size={16} /> 폰트</button><button className="top-button" onClick={() => enterReadOnlyPreview("page-overview")}><Grid2X2 size={16} /> 전체보기</button><button className="top-button" onClick={() => enterReadOnlyPreview("webtoon-preview")}><MonitorPlay size={16} /> 이어보기</button><button className="primary-button top-export" onClick={() => setDialog("export")}><Download size={16} /> 내보내기</button></div>
       </header>
 
       <section className={`workspace ${effectLibraryOpen ? "effect-library-open" : ""}`}>
+        {adaptivePanel && <button className="adaptive-scrim" aria-label="열린 패널 닫기" onClick={() => setAdaptivePanel(null)} />}
         <aside className="left-sidebar">
+          <div className="adaptive-drawer-heading"><div><span>작업 공간</span><strong>페이지와 도구</strong></div><button className="icon-button" aria-label="작업 패널 닫기" onClick={() => setAdaptivePanel(null)}><X size={18} /></button></div>
           <button className="new-page-button" onClick={addPage}><Plus size={16} /> 페이지 추가</button>
-          <div className="sidebar-section pages-section"><div className="sidebar-heading"><span>페이지</span><span>{project.pages.length}</span></div>{project.pages.map((item, index) => <button draggable className={`page-card ${currentPageId === item.id ? "selected" : ""}`} key={item.id} onDragStart={() => setDraggedPageId(item.id)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (draggedPageId) movePageTo(draggedPageId, item.id); setDraggedPageId(null); }} onClick={() => { setCurrentPageId(item.id); setSelectedId(null); }}><GripVertical size={12} /><span className="page-thumb"><span style={{ width: `${Math.min(72, (item.width / item.height) * 70)}px` }} /></span><strong>{item.name}</strong><small>{index + 1}</small></button>)}</div>
+          <div className="sidebar-section pages-section"><div className="sidebar-heading"><span>페이지</span><span>{project.pages.length}</span></div>{project.pages.map((item, index) => <button draggable className={`page-card ${currentPageId === item.id ? "selected" : ""}`} key={item.id} onDragStart={() => setDraggedPageId(item.id)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); if (draggedPageId) movePageTo(draggedPageId, item.id); setDraggedPageId(null); }} onClick={() => { setCurrentPageId(item.id); setSelectedId(null); setAdaptivePanel(null); }}><GripVertical size={12} /><span className="page-thumb"><span style={{ width: `${Math.min(72, (item.width / item.height) * 70)}px` }} /></span><strong>{item.name}</strong><small>{index + 1}</small></button>)}</div>
           <div className="sidebar-section"><div className="sidebar-heading"><span>요소 추가</span></div><div className="add-tools"><ToolButton icon={<Square size={17} />} label="컷" onClick={addPanel} /><ToolButton icon={<ImagePlus size={17} />} label="이미지" onClick={() => imageInputRef.current?.click()} /><ToolButton icon={<CircleDot size={17} />} label="말풍선" onClick={() => addBalloon()} /><ToolButton icon={<Type size={17} />} label="텍스트" onClick={() => addText("text")} /><ToolButton icon={<Volume2 size={17} />} label="효과음" onClick={() => addText("sfx")} /><ToolButton icon={<Sparkles size={17} />} label="효과" onClick={() => addText("sfx")} /></div></div>
           <div className="sidebar-section"><div className="sidebar-heading"><span>빠른 레이아웃</span><button onClick={() => applyTemplate("4")}>전체보기</button></div><div className="layout-buttons"><button onClick={() => applyTemplate("2")}><span className="layout-2" />2컷</button><button onClick={() => applyTemplate("3")}><span className="layout-3" />3컷</button><button onClick={() => applyTemplate("4")}><span className="layout-4" />4컷</button></div></div>
           <div className="sidebar-section asset-section"><div className="sidebar-heading"><span>프로젝트 자료</span><button onClick={() => imageInputRef.current?.click()}><Plus size={14} /></button></div><div className="asset-grid">{project.assets.slice(-6).map((asset) => <button className="asset-thumb" key={asset.id} title={`${asset.name} — 선택한 컷의 최상단 이미지 레이어로 추가`} onClick={() => { if (selected?.type === "panel") { const layer = makePanelImageLayer(imageSource(asset) ?? "", asset.id, asset.name); updateElement(selected.id, withPanelLayers(selected, [layer, ...panelLayersFor(selected)], layer.id)); setToast(`${asset.name}을 최상단 이미지 레이어로 추가했습니다`); } else setToast("먼저 이미지를 넣을 컷을 선택하세요"); }}><img src={asset.previewSource ?? imageSource(asset)} alt="" /></button>)}</div></div>
-          <div className="sidebar-footer"><button onClick={() => setDialog("new")}><PanelTop size={16} /> 새 프로젝트</button><button onClick={() => projectInputRef.current?.click()}><FolderOpen size={16} /> 불러오기</button><button onClick={saveProjectFile}><Save size={16} /> 프로젝트 저장</button></div>
+          <div className="sidebar-footer"><button onClick={() => setDialog("new")}><PanelTop size={16} /> 새 프로젝트</button><button onClick={() => projectInputRef.current?.click()}><FolderOpen size={16} /> 불러오기</button><button onClick={saveProjectFile}><Save size={16} /> 프로젝트 저장</button><button onClick={() => setDialog("fonts")}><Type size={16} /> 폰트 관리</button><button onClick={() => enterReadOnlyPreview("page-overview")}><Grid2X2 size={16} /> 전체 페이지 보기</button></div>
         </aside>
 
         {viewMode === "edit-page" ? <>
@@ -3302,6 +3732,9 @@ function App() {
             setImageEditingPanelId(null);
             setEffectLibraryPanelId(selected.id);
           }}
+          onOpenRemoveBackground={(layer) => openLayerProcessing("remove-background", layer)}
+          onOpenUpscale={(layer) => openLayerProcessing("upscale", layer)}
+          onClose={() => setAdaptivePanel(null)}
           fonts={project.fonts ?? DEFAULT_FONTS}
         />
         </> : <ProjectPreview
@@ -3326,10 +3759,18 @@ function App() {
       </section>
 
       {viewMode === "edit-page" && <section className="bottom-panel">
-        <div className="bottom-heading"><div><Layers3 size={16} /><strong>레이어</strong><span>{page.elements.length}</span></div><button onClick={() => setShowGrid(!showGrid)} className={showGrid ? "grid-active" : ""}><Grid2X2 size={15} /> 격자</button></div>
+        <div className="bottom-heading"><div><Layers3 size={16} /><strong>레이어</strong><span>{page.elements.length}</span></div><div className="bottom-heading-actions"><button onClick={() => setShowGrid(!showGrid)} className={showGrid ? "grid-active" : ""}><Grid2X2 size={15} /> 격자</button><button className="adaptive-close-button" aria-label="레이어 패널 닫기" onClick={() => setAdaptivePanel(null)}><X size={16} /></button></div></div>
         <div className="layers-list"><LayerTree page={page} selectedId={selectedId} onSelect={(id) => selectCanvasElement(id)} onToggleVisibility={toggleVisibility} onMoveLayer={moveLayer} /></div>
         <div className="statusbar"><span>{page.name} · {project.pages.length}페이지</span><span>{page.width} × {page.height}px</span><span>{page.dpi} DPI</span><button onClick={() => setZoom(0.76)}>화면 맞춤</button><div><button onClick={() => setZoom(Math.max(.5, zoom - .1))}><ZoomOut size={14} /></button><span>{Math.round(zoom * 100)}%</span><button onClick={() => setZoom(Math.min(6, zoom + .1))}><ZoomIn size={14} /></button></div><button className={showGrid ? "active" : ""} onClick={() => setShowGrid(!showGrid)}><Grid2X2 size={14} /> 격자</button></div>
       </section>}
+
+      {viewMode === "edit-page" && <nav className="adaptive-nav" aria-label="태블릿 및 휴대폰 작업 도구">
+        <button className={adaptivePanel === "library" ? "active" : ""} onClick={() => toggleAdaptivePanel("library")}><PanelTop size={19} /><span>작업</span></button>
+        <button className={adaptivePanel === "layers" ? "active" : ""} onClick={() => toggleAdaptivePanel("layers")}><Layers3 size={19} /><span>레이어</span></button>
+        <button className={adaptivePanel === "properties" ? "active" : ""} onClick={() => toggleAdaptivePanel("properties")}><MousePointer2 size={19} /><span>속성</span></button>
+        <button onClick={() => enterReadOnlyPreview("webtoon-preview")}><MonitorPlay size={19} /><span>미리보기</span></button>
+        <button className="adaptive-export-action" onClick={() => { setAdaptivePanel(null); setDialog("export"); }}><Download size={19} /><span>내보내기</span></button>
+      </nav>}
 
       <input ref={imageInputRef} hidden type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) importImageFile(file); event.target.value = ""; }} />
       <input ref={bubbleInputRef} hidden type="file" accept="image/svg+xml,image/png,.svg,.png" onChange={(event) => { const file = event.target.files?.[0]; if (file) importCustomBubble(file); event.target.value = ""; }} />
@@ -3343,6 +3784,8 @@ function App() {
         updateElement(selected.id, { fontId: font.fontId, fontFamily: font.fontFamily } as Partial<TextElement | BalloonElement>);
         setToast(`${font.displayName}을 적용했습니다`);
       }} />}
+      {dialog === "remove-background" && processingLayer && <RemoveBackgroundDialog layer={processingLayer} onClose={() => { setDialog(null); setProcessingTarget(null); }} onApply={applyLayerMask} />}
+      {dialog === "upscale" && processingLayer && <UpscaleDialog layer={processingLayer} onClose={() => { setDialog(null); setProcessingTarget(null); }} onApply={applyUpscale} />}
       {contextMenu && <PanelContextMenu x={contextMenu.x} y={contextMenu.y} onAction={handlePanelContextAction} />}
       {dialog === "preview" && <div className="modal-backdrop"><div className="dialog preview-dialog"><div className="dialog-heading"><div><span className="eyebrow">PREVIEW</span><h2>{page.name} 미리보기</h2></div><button className="icon-button" onClick={() => setDialog(null)}><X size={19} /></button></div><div className="preview-body"><CanvasEditor page={page} selectedId={null} selectedPanelIds={[]} setSelectedId={() => undefined} moveElement={() => undefined} zoom={0.54} setZoom={() => undefined} showGrid={false} preview stageRef={stageRef} onScale={() => undefined} onDropImage={() => undefined} shapeEditingPanelId={null} selectedVertex={null} imageEditingPanelId={null} onPanelInteractionStart={() => undefined} onPanelPreview={() => undefined} onPanelInteractionEnd={() => undefined} onVertexSelect={() => undefined} onVertexMove={() => undefined} onVertexAdd={() => undefined} onPanelContext={() => undefined} onExitShapeEdit={() => undefined} onImageMove={() => undefined} onImageScale={() => undefined} onImageEnter={() => undefined} onPanelLayerSelect={() => undefined} onBalloonResize={() => undefined} onBalloonTail={() => undefined} onAlignPanels={() => undefined} onDistributePanels={() => undefined} onApplyPanelGap={() => undefined} smartGuides={[]} snapEnabled={false} onSnapToggle={() => undefined} onPanelMovePreview={() => undefined} onPanelMoveEnd={() => undefined} /></div></div></div>}
     </main>
